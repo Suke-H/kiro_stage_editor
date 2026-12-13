@@ -1,6 +1,5 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 
 import { useSelector, useDispatch } from "react-redux";
 import { RootState, AppDispatch } from "@/store";
@@ -12,26 +11,24 @@ import { PanelList } from "@/components/editor/panel-list";
 import { SolverGridViewer } from "@/components/solver/solver-grid-viewer";
 import { useState } from "react";
 
-/** 画面に表示する解の最大件数（探索結果そのものは制限しない） */
-const MAX_DISPLAY_SOLUTIONS = 50;
+/** 一度に表示する解の件数 */
+const DISPLAY_COUNT_STEP = 50;
 
 const SolverPage: React.FC = () => {
   const dispatch = useDispatch<AppDispatch>();
-  const [minimizePanels, setMinimizePanels] = useState(true);
+  const [displayCount, setDisplayCount] = useState(DISPLAY_COUNT_STEP);
 
   const grid      = useSelector((s: RootState) => s.grid.grid);
   const panels    = useSelector((s: RootState) => s.panelList.panels);
   const solutions = useSelector((s: RootState) => s.solution.solutions);
+  const isTruncated = useSelector((s: RootState) => s.solution.isTruncated);
   const status    = useSelector((s: RootState) => s.solution.status);
   const error     = useSelector((s: RootState) => s.solution.error);
-  const displaySolutions = solutions.slice(0, MAX_DISPLAY_SOLUTIONS);
+  const displaySolutions = solutions.slice(0, displayCount);
 
   const solve = async () => {
-    const resultAction = await dispatch(solvePuzzleAsync({ 
-      grid, 
-      panels, 
-      minimizePanels 
-    }));
+    setDisplayCount(DISPLAY_COUNT_STEP);
+    const resultAction = await dispatch(solvePuzzleAsync({ grid, panels }));
     
     if (solvePuzzleAsync.fulfilled.match(resultAction)) {
       dispatch(
@@ -72,12 +69,6 @@ const SolverPage: React.FC = () => {
                 {status === 'loading' ? "解を探索中..." : "Solve"}
               </Button>
             </div>
-            
-            {/* トグルボタン */}
-            <div className="flex justify-center items-center gap-2">
-              <Switch checked={minimizePanels} onCheckedChange={setMinimizePanels} />
-              <span>パネル設置数が最小の解を表示</span>
-            </div>
           </div>
 
           <div className="flex flex-col gap-8 mt-6">
@@ -93,23 +84,40 @@ const SolverPage: React.FC = () => {
                 ) : (
                   <>
                     <div className="text-center text-sm text-gray-600 mb-4">
-                      {solutions.length}個の解が見つかりました
-                      {solutions.length > MAX_DISPLAY_SOLUTIONS && (
-                        <div>多いため、先頭の{MAX_DISPLAY_SOLUTIONS}個のみ表示しています</div>
-                      )}
+                      {solutions.length}個{isTruncated && "以上"}の解が見つかりました
                     </div>
                     
-                    {displaySolutions.map((phasedSolution, solutionIdx) =>
-                      phasedSolution.phases.map((_, phaseIdx) => {
-                        const globalIndex = solutions.slice(0, solutionIdx).reduce((acc, ps) => acc + ps.phases.length, 0) + phaseIdx;
-                        return (
-                          <div key={`${solutionIdx}-${phaseIdx}`} className="flex gap-6 items-start mr-8">
-                            <div className="text-sm mb-2">解{solutionIdx + 1} - フェーズ{phaseIdx + 1}</div>
-                            <SolverGridViewer baseGrid={grid} index={globalIndex} />
-                            <SolverPanelList solutionIndex={globalIndex} />
+                    {displaySolutions.map((phasedSolution, solutionIdx) => {
+                      const firstIndex = solutions
+                        .slice(0, solutionIdx)
+                        .reduce((total, { phases }) => total + phases.length, 0);
+                      return (
+                        <section key={solutionIdx} className="border-t pt-4">
+                          <h3 className="text-lg font-bold mb-4">解{solutionIdx + 1}</h3>
+                          <div className="flex flex-col gap-6">
+                            {phasedSolution.phases.map((_, phaseIdx) => (
+                              <div key={phaseIdx}>
+                                <div className="text-sm mb-2">フェーズ{phaseIdx + 1}</div>
+                                <div className="flex gap-6 items-start mr-8">
+                                  <SolverGridViewer baseGrid={grid} index={firstIndex + phaseIdx} />
+                                  <SolverPanelList solutionIndex={firstIndex + phaseIdx} />
+                                </div>
+                              </div>
+                            ))}
                           </div>
-                        );
-                      })
+                        </section>
+                      );
+                    })}
+
+                    {solutions.length > displayCount && (
+                      <div className="flex justify-center">
+                        <Button
+                          variant="secondary"
+                          onClick={() => setDisplayCount((count) => count + DISPLAY_COUNT_STEP)}
+                        >
+                          さらに表示（残り{solutions.length - displayCount}個）
+                        </Button>
+                      </div>
                     )}
                   </>
                 )}

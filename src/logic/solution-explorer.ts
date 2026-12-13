@@ -1,11 +1,9 @@
 import { Grid } from "@/types/grid";
 import { Panel, CopyPanel } from "@/types/panel";
 import { PanelPlacement, PhasedSolution, PhaseGrids } from "@/types/panel-placement";
-import { Result, PathResult } from "@/types/path";
-// import { findPath } from './pathfinding';
+import { Result } from "@/types/path";
 import { evaluateAllPaths } from "./pathfinding/wolf-evaluation";
 import { placePanels, canPlaceSinglePanel } from "./panels";
-import { filterDuplicateSolutions } from "./filter-duplicate-solutions";
 import { SwapOperation } from "./grid-utils";
 import {
   applySwapPanel,
@@ -20,87 +18,321 @@ import {
   placePanelInInventory,
   resetPanelInventory,
 } from "./panel-inventory";
+import {
+  collectDistinctPlacements,
+  createPlacementCollector,
+  PlacementState,
+} from "./placement-collector";
+
+/**
+ * 解探索の方針
+ *
+ * 1. 盤面のつながりを調べる（同じ状態は1回だけ探索する）
+ * 2. つながりをたどって、クリアまでの手順をすべて組み立てる
+ *
+ * 同じ状態に別の手順で着いた場合も、つながりとして残すので別解は消えない。
+ * 省くのは次の3つだけ。
+ * - 置く順番・入れ替えの選ぶ順番・同形パネルの違いだけの、同じ手
+ * - 別の解に余計なパネルを足しただけの手
+ * - 休憩で以前と同じ状態に戻るループ
+ */
+
+/** 組み立てる解の上限（これを超えたら isTruncated を立てる） */
+const MAX_SOLUTIONS = 1000;
+/** 手順の組み立てで調べる回数の上限 */
+const MAX_ROUTE_STEPS = 200_000;
 
 /** パラメータ */
 export interface ExploreParams {
   initialGrid: Grid;
   panels: Panel[];
-  findAll: boolean; // false: 最初の解で打ち切り
+  findAll: boolean; // false: 最初の解のみ返す
 }
 
-/** パズル問題の定義 */
-interface PuzzleProblemSet {
-  grid: Grid;
-  phaseHistory: Grid[];
-  placementHistory: PanelPlacement[][];
+export interface ExploreResult {
+  solutions: PhasedSolution[];
+  isTruncated: boolean; // 上限で打ち切り、出していない解がある可能性がある
+}
+
+/** 再生1回分の手（パネル配置と、旗・スイッチ到達後に自動で続くフェーズ） */
+interface PlayOption {
+  placements: PanelPlacement[];
   phaseGrids: PhaseGrids[];
-  panelInventory: PanelInventory;
-  copyPanels: CopyPanel[];
-  swapOperations: SwapOperation[];
-  phaseStartGrid: Grid;
-  canPlacePanels: boolean; // 旗・スイッチ到達後はゴールか休憩までパネル配置不可
 }
 
-/** 解探索アルゴリズム */
+/** フェーズ開始時の状態と、そこからの再生結果 */
+interface PhaseNode {
+  grid: Grid;
+  panelInventory: PanelInventory;
+  phaseHistory: Grid[];
+  clearOptions: PlayOption[];
+  restOptions: Map<string, PlayOption[]>; // 休憩後の状態キー → そこへ着く手
+}
+
+/** 再生結果 */
+type PlayOutcome =
+  | { type: 'clear'; followingGrids: Grid[] }
+  | { type: 'rest'; followingGrids: Grid[]; nextGrid: Grid; flagCount: number }
+  | { type: 'none' };
+
+/** 解探索（フェーズ数の少ない順、同じならパネル数の少ない順） */
 export const exploreSolutions = (opts: ExploreParams): PhasedSolution[] => {
-  const solutions: PhasedSolution[] = [];
-  const visitedPhaseStates = new Set<string>([
-    createStateKey(opts.initialGrid, createPanelInventory(opts.panels), [], []),
+  const { solutions } = exploreSolutionsWithStatus(opts);
+  return opts.findAll ? solutions : solutions.slice(0, 1);
+};
+
+/** 解探索（打ち切りの有無つき） */
+export const exploreSolutionsWithStatus = (
+  { initialGrid, panels }: Omit<ExploreParams, 'findAll'>,
+): ExploreResult => {
+  const { nodes, startKey, isTruncated: isGraphTruncated } = buildPhaseGraph(initialGrid, panels);
+  const { solutions, isTruncated: isRouteTruncated } = buildSolutions(nodes, startKey);
+
+  const countPanels = (solution: PhasedSolution) =>
+    solution.phases.reduce((total, placements) => total + placements.length, 0);
+  solutions.sort(
+    (a, b) => a.phases.length - b.phases.length || countPanels(a) - countPanels(b),
+  );
+
+  return { solutions, isTruncated: isGraphTruncated || isRouteTruncated };
+};
+
+/** フェーズ開始時の状態のつながりを調べる */
+const buildPhaseGraph = (initialGrid: Grid, panels: Panel[]) => {
+  const createNode = (grid: Grid, panelInventory: PanelInventory, history: Grid[]): PhaseNode => ({
+    grid,
+    panelInventory,
+    phaseHistory: [...history, grid],
+    clearOptions: [],
+    restOptions: new Map(),
+  });
+
+  const initialInventory = createPanelInventory(panels);
+  const startKey = createStateKey(initialGrid, initialInventory, [], []);
+  const nodes = new Map<string, PhaseNode>([
+    [startKey, createNode(initialGrid, initialInventory, [])],
   ]);
+  let isTruncated = false;
 
-  const puzzleSetGroup: PuzzleProblemSet[] = [
-    {
-      grid: opts.initialGrid,
-      phaseHistory: [opts.initialGrid],
-      placementHistory: [],
-      phaseGrids: [],
-      panelInventory: createPanelInventory(opts.panels),
-      copyPanels: [],
-      swapOperations: [],
-      phaseStartGrid: opts.initialGrid,
-      canPlacePanels: true,
-    },
-  ];
+  // Map は走査中に追加した要素も順に回る
+  for (const node of nodes.values()) {
+    const { clearStates, restStates, isTruncated: isPhaseTruncated } = explorePhase(node);
+    isTruncated ||= isPhaseTruncated;
+    node.clearOptions = clearStates;
 
-  while (puzzleSetGroup.length > 0) {
-    const puzzleSet = puzzleSetGroup.pop()!;
-    const results = exploreStep(
-      puzzleSet.grid,
-      puzzleSet.panelInventory,
-      puzzleSet.copyPanels,
-      puzzleSet.phaseHistory,
-      puzzleSet.swapOperations,
-      puzzleSet.phaseStartGrid,
-      puzzleSet.canPlacePanels,
-    );
-
-    const processed = handleResult(
-      results,
-      puzzleSet,
-      opts.findAll,
-      visitedPhaseStates,
-    );
-    solutions.push(...processed.newSolutions);
-    puzzleSetGroup.push(...processed.newPuzzleSetGroup);
-
-    if (processed.shouldStop) {
-      return solutions;
+    for (const [key, { nextGrid, nextInventory, options }] of restStates) {
+      node.restOptions.set(key, options);
+      if (!nodes.has(key)) {
+        nodes.set(key, createNode(nextGrid, nextInventory, node.phaseHistory));
+      }
     }
   }
 
-  return filterDuplicateSolutions(solutions);
+  return { nodes, startKey, isTruncated };
 };
 
-/** 探索結果の型 */
-interface StepResult {
-  pathResult: PathResult;
-  wolfResults: PathResult[];
-  placements: PanelPlacement[];
-  finalGrid: Grid; // パネル配置後のグリッド
+/** フェーズ内の配置状態 */
+interface BoardState extends PlacementState {
+  grid: Grid;
   panelInventory: PanelInventory;
   copyPanels: CopyPanel[];
   swapOperations: SwapOperation[];
 }
+
+/** 1フェーズ：パネルを1枚ずつ置いた状態をすべて調べ、再生結果ごとに手をまとめる */
+const explorePhase = (node: PhaseNode) => {
+  const evaluate = createPlayEvaluator(node);
+  const clearStates: { state: BoardState; followingGrids: Grid[] }[] = [];
+  const restStates = new Map<string, {
+    nextGrid: Grid;
+    nextInventory: PanelInventory;
+    reached: { state: BoardState; followingGrids: Grid[] }[];
+  }>();
+
+  const initialState: BoardState = {
+    grid: node.grid,
+    panelInventory: node.panelInventory,
+    copyPanels: [],
+    swapOperations: [],
+    parents: [],
+  };
+  const keyOf = (state: BoardState) =>
+    createStateKey(state.grid, state.panelInventory, state.copyPanels, state.swapOperations);
+  const states = new Map<string, BoardState>([[keyOf(initialState), initialState]]);
+
+  // 置いた枚数の少ない順に回る
+  for (const state of states.values()) {
+    const outcome = evaluate(state);
+
+    if (outcome.type === 'clear') {
+      clearStates.push({ state, followingGrids: outcome.followingGrids });
+      continue; // クリア済みの状態にパネルを足すのは余計な手
+    }
+    if (outcome.type === 'rest') {
+      let inventory = state.panelInventory;
+      for (let i = 0; i < outcome.flagCount; i++) inventory = collectPlacedFlagInInventory(inventory);
+      const nextInventory = resetPanelInventory(inventory);
+      const key = createStateKey(outcome.nextGrid, nextInventory, [], []);
+      const entry = restStates.get(key) ?? { nextGrid: outcome.nextGrid, nextInventory, reached: [] };
+      entry.reached.push({ state, followingGrids: outcome.followingGrids });
+      restStates.set(key, entry);
+    }
+
+    for (const { placement, ...next } of placeNextPanel(state)) {
+      const nextState: BoardState = { ...next, parents: [] };
+      const key = keyOf(nextState);
+      const known = states.get(key) ?? nextState;
+      // 既に調べた状態でも、別の手順で着いたことは残す
+      known.parents.push({ state, placement });
+      states.set(key, known);
+    }
+  }
+
+  const collector = createPlacementCollector();
+  const toOptions = (reached: { state: BoardState; followingGrids: Grid[] }[]): PlayOption[] =>
+    collectDistinctPlacements(collector, reached).map(({ item, placements }) => ({
+      placements,
+      phaseGrids: [
+        { before: node.grid, after: item.state.grid },
+        ...item.followingGrids.map((grid) => ({ before: grid, after: grid })),
+      ],
+    }));
+
+  const clearOptions = toOptions(clearStates);
+  const restOptions = [...restStates].map(([key, { nextGrid, nextInventory, reached }]) =>
+    [key, { nextGrid, nextInventory, options: toOptions(reached) }] as const);
+
+  return {
+    clearStates: clearOptions,
+    restStates: restOptions,
+    isTruncated: collector.isTruncated(),
+  };
+};
+
+/** 再生した結果を求める。旗・スイッチに着いたら、パネル配置なしで続きを歩く */
+const createPlayEvaluator = (node: PhaseNode) => {
+  const cache = new Map<string, PlayOutcome>();
+
+  const play = (startGrid: Grid, swapOperations: SwapOperation[]): PlayOutcome => {
+    const followingGrids: Grid[] = [];
+    let grid = startGrid;
+    let flagCount = 0;
+
+    for (;;) {
+      const { startResult, wolfResults, finalResult } = evaluateAllPaths(
+        grid,
+        node.phaseHistory,
+        swapOperations,
+        node.grid,
+      );
+      if (finalResult === Result.HasClearPath) return { type: 'clear', followingGrids };
+      if (!startResult.nextGrid) return { type: 'none' };
+
+      if (finalResult === Result.HasRestPath) {
+        const nextGrid = createCombinedNextGrid(
+          startResult, wolfResults, startResult.nextGrid, grid, swapOperations, true,
+        );
+        return nextGrid ? { type: 'rest', followingGrids, nextGrid, flagCount } : { type: 'none' };
+      }
+      if (finalResult !== Result.HasFlagPath && finalResult !== Result.HasSwitchPath) {
+        return { type: 'none' };
+      }
+
+      const nextGrid = createCombinedNextGrid(startResult, wolfResults, startResult.nextGrid, grid);
+      if (!nextGrid) return { type: 'none' };
+      if (finalResult === Result.HasFlagPath) flagCount++;
+      followingGrids.push(nextGrid);
+      grid = nextGrid;
+    }
+  };
+
+  return ({ grid, swapOperations }: BoardState): PlayOutcome => {
+    const key = JSON.stringify([grid, swapOperations.map(({ first, second }) => [first, second])]);
+    let outcome = cache.get(key);
+    if (!outcome) {
+      outcome = play(grid, swapOperations);
+      cache.set(key, outcome);
+    }
+    return outcome;
+  };
+};
+
+/** 開始からクリアまでの手順を、休憩の少ない順にすべて組み立てる */
+const buildSolutions = (nodes: Map<string, PhaseNode>, startKey: string): ExploreResult => {
+  const solutions: PhasedSolution[] = [];
+  const restsToClear = countRestsToClear(nodes);
+  const shortest = restsToClear.get(startKey);
+  if (shortest === undefined) return { solutions, isTruncated: false };
+
+  let stepCount = 0;
+  let isTruncated = false;
+  const route = new Set<string>();
+  const history: Grid[] = [];
+
+  const extend = (key: string, remainingRests: number, options: PlayOption[]): void => {
+    if (isTruncated) return;
+    if (++stepCount > MAX_ROUTE_STEPS) {
+      isTruncated = true;
+      return;
+    }
+    const node = nodes.get(key)!;
+    route.add(key);
+    history.push(node.grid);
+
+    if (remainingRests === 0) {
+      for (const option of node.clearOptions) {
+        if (solutions.length >= MAX_SOLUTIONS) {
+          isTruncated = true;
+          break;
+        }
+        solutions.push(toPhasedSolution([...options, option], history));
+      }
+    } else {
+      for (const [nextKey, restOptions] of node.restOptions) {
+        if (route.has(nextKey)) continue; // 以前と同じ状態に戻るループ
+        const needed = restsToClear.get(nextKey);
+        if (needed === undefined || needed > remainingRests - 1) continue;
+        for (const option of restOptions) extend(nextKey, remainingRests - 1, [...options, option]);
+      }
+    }
+
+    route.delete(key);
+    history.pop();
+  };
+
+  for (let rests = shortest; rests < nodes.size && !isTruncated; rests++) {
+    extend(startKey, rests, []);
+  }
+  return { solutions, isTruncated };
+};
+
+/** 各状態から、クリアまでに最低何回休憩するか（クリアできない状態は含まない） */
+const countRestsToClear = (nodes: Map<string, PhaseNode>): Map<string, number> => {
+  const previousKeys = new Map<string, string[]>();
+  for (const [key, node] of nodes) {
+    for (const nextKey of node.restOptions.keys()) {
+      previousKeys.set(nextKey, [...(previousKeys.get(nextKey) ?? []), key]);
+    }
+  }
+
+  const counts = new Map<string, number>();
+  for (const [key, node] of nodes) {
+    if (node.clearOptions.length > 0) counts.set(key, 0);
+  }
+  for (const [key, count] of counts) {
+    for (const previousKey of previousKeys.get(key) ?? []) {
+      if (!counts.has(previousKey)) counts.set(previousKey, count + 1);
+    }
+  }
+  return counts;
+};
+
+const toPhasedSolution = (options: PlayOption[], history: Grid[]): PhasedSolution => ({
+  phases: options.flatMap(({ placements, phaseGrids }) =>
+    phaseGrids.map((_, index) => (index === 0 ? placements : []))),
+  phaseHistory: [...history],
+  phaseGrids: options.flatMap(({ phaseGrids }) => phaseGrids),
+});
 
 /** placePanels の戻り値（生成パネルの有無でユニオン） */
 type PlacePanelsReturn =
@@ -113,164 +345,55 @@ function hasCopyPanel(
   return ret.length === 3;
 }
 
-/** 1ステップ：順序つき・1枚ずつ置く（0枚＝何もしない も含め全組み合わせを評価） */
-const exploreStep = (
-  currentGrid: Grid,
-  panelInventory: PanelInventory,
-  currentCopyPanels: CopyPanel[],
-  phaseHistory: Grid[],
-  initialSwapOperations: SwapOperation[],
-  phaseStartGrid: Grid,
-  canPlacePanels: boolean,
-): StepResult[] => {
-  const results: StepResult[] = [];
+type PlacedState = Omit<BoardState, 'parents'> & { placement: PanelPlacement };
 
-  type State = {
-    grid: Grid;
-    panelInventory: PanelInventory;
-    copyPanels: CopyPanel[];
-    seq: PanelPlacement[];   // 置いた順序の履歴（= placements）
-    swapOperations: SwapOperation[];
-  };
+/** 手元のパネルを1枚置いた結果をすべて生成（Cutを置いたら貼付パネルを手元に加える） */
+const placeNextPanel = (state: BoardState): PlacedState[] => {
+  const placed: PlacedState[] = [];
 
-  // 初期状態（このフェーズの開始点）
-  const worklist: State[] = [
-    {
-      grid: currentGrid,
-      panelInventory,
-      copyPanels: currentCopyPanels,
-      seq: [],
-      swapOperations: initialSwapOperations,
-    },
-  ];
+  for (const panel of uniqueByShape([...state.panelInventory.panels, ...state.copyPanels])) {
+    const isCopyPanel = panel.type === "Paste";
+    const panelInventory = isCopyPanel
+      ? state.panelInventory
+      : placePanelInInventory(state.panelInventory, panel as Panel);
+    const copyPanels = isCopyPanel
+      ? state.copyPanels.filter((copyPanel) => copyPanel.id !== panel.id)
+      : state.copyPanels;
 
-  const visitedStates = new Set<string>();
-  const panelUsageRecorder = createPanelUsageRecorder();
-
-  // 置いた枚数の少ない順に探索する（同ボードでパネルの少ない状態を先に記録するため）
-  for (let head = 0; head < worklist.length; head++) {
-    // 現在の状態を取り出す
-    const state = worklist[head];
-    // 置き順や同形パネルの違いだけの状態は評価済みなのでスキップ
-    const stateKey = createStateKey(state.grid, state.panelInventory, state.copyPanels, state.swapOperations);
-    if (visitedStates.has(stateKey)) continue;
-    visitedStates.add(stateKey);
-    // 同ボードで、より少ないパネルで済む状態が既にあれば無駄なのでスキップ
-    if (!panelUsageRecorder.recordIfNotWasteful(state)) continue;
-    // 評価
-    const { startResult, wolfResults, finalResult } = evaluateAllPaths(
-      state.grid,
-      phaseHistory,
-      state.swapOperations,
-      phaseStartGrid,
-    );
-    const pathResult = { ...startResult, result: finalResult };
-    
-    // パネル配置後のグリッド（state.gridは既に配置後）
-    const finalGrid = state.grid;
-    
-    results.push({
-      pathResult,
-      wolfResults,
-      placements: state.seq,
-      finalGrid,
-      panelInventory: state.panelInventory,
-      copyPanels: state.copyPanels,
-      swapOperations: state.swapOperations,
-    });
-    if (!canPlacePanels) continue;
-    // クリア済みの状態にパネルを足すのは無駄なので探索しない
-    if (finalResult === Result.HasClearPath) continue;
-    // アクション実施
-    const nextStates = handleAction(state);
-    // 組み合わせを追加
-    for (const ns of nextStates) worklist.push(ns);
-  }
-
-  return results;
-};
-
-/** アクション： 在庫にあるパネルを1枚取り出して設置した結果をすべて生成
- * 置いた後にGrid反映
- * 置いたパネルを減らす
- * Cutを設置した場合、CopyPanelを在庫に追加
-*/
-function handleAction(state: {
-  grid: Grid;
-  panelInventory: PanelInventory;
-  copyPanels: CopyPanel[];
-  seq: PanelPlacement[];
-  swapOperations: SwapOperation[];
-}): Array<{
-  grid: Grid;
-  panelInventory: PanelInventory;
-  copyPanels: CopyPanel[];
-  seq: PanelPlacement[];
-  swapOperations: SwapOperation[];
-}> {
-  const out: Array<{
-    grid: Grid;
-    panelInventory: PanelInventory;
-    copyPanels: CopyPanel[];
-    seq: PanelPlacement[];
-    swapOperations: SwapOperation[];
-  }> = [];
-
-  // 在庫から1枚ずつ取り出して配置
-  const panels = [...state.panelInventory.panels, ...state.copyPanels];
-  for (const panel of panels) {
     if (panel.type === "Swap") {
-      const panelInventoryAfterPlacement = placePanelInInventory(state.panelInventory, panel as Panel);
       for (const placement of enumerateSwapPanelPlacements(state.grid, panel)) {
         const secondPoint = placement.secondPoint!;
         const first = { row: placement.point.y, col: placement.point.x };
         const second = { row: secondPoint.y, col: secondPoint.x };
-        out.push({
+        placed.push({
           grid: applySwapPanel(state.grid, first, second),
-          panelInventory: panelInventoryAfterPlacement,
-          copyPanels: state.copyPanels,
-          seq: [...state.seq, placement],
+          panelInventory,
+          copyPanels,
           swapOperations: [
             ...state.swapOperations,
-            { first, second, historyDepth: state.seq.length + 1 },
+            { first, second, historyDepth: state.panelInventory.removedPanels.length + 1 },
           ],
+          placement,
         });
       }
       continue;
     }
 
-    // 配置できる場所を列挙
-    const placements = enumerateSinglePanel(state.grid, panel);
-    if (placements.length === 0) continue;
-    // 各配置候補に対して配置実施
-    for (const placement of placements) {
+    for (const placement of enumerateSinglePanel(state.grid, panel)) {
       const ret = placePanels(state.grid, [placement], false) as PlacePanelsReturn;
-      const gridAfter = ret[0];
-      const isValid = ret[1];
-      if (!isValid) continue;
-
-      // 在庫更新：使った1枚を消費し、Cutなら生成されたCopyを在庫に加える
-      const isCopyPanel = panel.type === "Paste";
-      const panelInventoryAfterPlacement = isCopyPanel
-        ? state.panelInventory
-        : placePanelInInventory(state.panelInventory, panel as Panel);
-      const copyPanelsAfterPlacement = isCopyPanel
-        ? state.copyPanels.filter((copyPanel) => copyPanel.id !== panel.id)
-        : state.copyPanels;
-      const generated = hasCopyPanel(ret) ? [ret[2].copyPanel] : [];
-
-      out.push({
-        grid: gridAfter,
-        panelInventory: panelInventoryAfterPlacement,
-        copyPanels: [...copyPanelsAfterPlacement, ...generated],
-        seq: [...state.seq, placement], // 順序を保持
+      if (!ret[1]) continue;
+      placed.push({
+        grid: ret[0],
+        panelInventory,
+        copyPanels: hasCopyPanel(ret) ? [...copyPanels, ret[2].copyPanel] : copyPanels,
         swapOperations: state.swapOperations,
+        placement,
       });
     }
   }
 
-  return out;
-}
+  return placed;
+};
 
 const enumerateSwapPanelPlacements = (
   grid: Grid,
@@ -293,8 +416,6 @@ const enumerateSwapPanelPlacements = (
           if (!isFirstSwapCell) {
             // (B,A) は (A,B) と同じ結果なので片方のみ列挙
             if (secondY < firstY || (secondY === firstY && secondX < firstX)) continue;
-            // 同じ中身のマス同士の入れ替えは盤面が変わらないので除外
-            if (firstCell.type === secondCell.type && firstCell.side === secondCell.side) continue;
           }
 
           placements.push({
@@ -316,9 +437,20 @@ const enumerateSwapPanelPlacements = (
 const panelShapeKey = (panel: Panel | CopyPanel): string =>
   `${panel.type}:${JSON.stringify(panel.cells)}`;
 
+/** 同形パネルはどれを使っても同じなので、先頭の1枚だけ残す */
+const uniqueByShape = (panels: (Panel | CopyPanel)[]): (Panel | CopyPanel)[] => {
+  const shapes = new Set<string>();
+  return panels.filter((panel) => {
+    const key = panelShapeKey(panel);
+    if (shapes.has(key)) return false;
+    shapes.add(key);
+    return true;
+  });
+};
+
 /**
  * 探索状態を識別するキー
- * ボード・手元のパネル・貼付パネル・入替の記録が同じなら、置き順や同形パネルの違いは同じ状態とみなす
+ * ボード・手元のパネル・貼付パネル・入替の記録が同じなら、その先の結果も同じになる
  */
 const createStateKey = (
   grid: Grid,
@@ -334,199 +466,6 @@ const createStateKey = (
   copyPanels: copyPanels.map(panelShapeKey).sort(),
   swaps: swapOperations.map(({ first, second }) => [first, second]),
 });
-
-/** パネル形状ごとの枚数 */
-const countPanelShapes = (panels: (Panel | CopyPanel)[]): Map<string, number> => {
-  const counts = new Map<string, number>();
-  for (const panel of panels) {
-    const key = panelShapeKey(panel);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  return counts;
-};
-
-/** a が b の枚数をすべて満たしているか */
-const coversPanelShapes = (a: Map<string, number>, b: Map<string, number>): boolean => {
-  for (const [key, count] of b) {
-    if ((a.get(key) ?? 0) < count) return false;
-  }
-  return true;
-};
-
-/**
- * 同ボードでのパネル使用状況を記録し、無駄な状態を判定する
- * 同じボード・入替の記録で、手元のパネルと貼付パネルがどちらも多い（以上の）状態が既にあれば、
- * パネルを余分に使っただけの無駄な状態とみなす
- */
-const createPanelUsageRecorder = () => {
-  const recordsByBoard = new Map<string, { panels: Map<string, number>; copyPanels: Map<string, number> }[]>();
-
-  return {
-    /** 無駄でなければ記録して true、無駄なら false */
-    recordIfNotWasteful: (state: {
-      grid: Grid;
-      panelInventory: PanelInventory;
-      copyPanels: CopyPanel[];
-      swapOperations: SwapOperation[];
-    }): boolean => {
-      const boardKey = JSON.stringify({
-        grid: state.grid,
-        swaps: state.swapOperations.map(({ first, second }) => [first, second]),
-      });
-      const panels = countPanelShapes(state.panelInventory.panels);
-      const copyPanels = countPanelShapes(state.copyPanels);
-      const records = recordsByBoard.get(boardKey) ?? [];
-
-      const isWasteful = records.some(
-        (record) => coversPanelShapes(record.panels, panels) && coversPanelShapes(record.copyPanels, copyPanels),
-      );
-      if (isWasteful) return false;
-
-      records.push({ panels, copyPanels });
-      recordsByBoard.set(boardKey, records);
-      return true;
-    },
-  };
-};
-
-/** 処理結果の型 */
-interface ProcessResult {
-  shouldStop: boolean;
-  newSolutions: PhasedSolution[];
-  newPuzzleSetGroup: PuzzleProblemSet[];
-}
-
-/** 結果処理全体を関数化 */
-const handleResult = (
-  results: StepResult[],
-  current: PuzzleProblemSet,
-  findAll: boolean,
-  visitedPhaseStates: Set<string>,
-): ProcessResult => {
-  const newSolutions: PhasedSolution[] = [];
-  const newPuzzleSetGroup: PuzzleProblemSet[] = [];
-
-  for (const result of results) {
-    switch (result.pathResult.result) {
-      case Result.HasClearPath:
-        newSolutions.push({
-          phases: [...current.placementHistory, result.placements],
-          phaseHistory: current.phaseHistory,
-          phaseGrids: [...current.phaseGrids, {
-            before: current.grid,
-            after: result.finalGrid
-          }],
-        });
-        if (!findAll)
-          return { shouldStop: true, newSolutions, newPuzzleSetGroup };
-        break;
-
-      case Result.HasRestPath: {
-        const transitionGrid = result.pathResult.nextGrid;
-        const nextGrid = transitionGrid
-          ? createCombinedNextGrid(
-              result.pathResult,
-              result.wolfResults,
-              transitionGrid,
-              result.finalGrid,
-              result.swapOperations,
-              true,
-            )
-          : null;
-
-        if (nextGrid) {
-          const panelInventory = resetPanelInventory(result.panelInventory);
-          const stateKey = createStateKey(nextGrid, panelInventory, [], []);
-          if (visitedPhaseStates.has(stateKey)) break;
-          visitedPhaseStates.add(stateKey);
-
-          newPuzzleSetGroup.push({
-            grid: nextGrid,
-            phaseHistory: [...current.phaseHistory, nextGrid],
-            placementHistory: [...current.placementHistory, result.placements],
-            phaseGrids: [...current.phaseGrids, {
-              before: current.grid,
-              after: result.finalGrid
-            }],
-            panelInventory,
-            copyPanels: [],
-            swapOperations: [],
-            phaseStartGrid: nextGrid,
-            canPlacePanels: true,
-          });
-        }
-        break;
-      }
-
-      case Result.HasFlagPath: {
-        const transitionGrid = result.pathResult.nextGrid;
-        const nextGrid = transitionGrid
-          ? createCombinedNextGrid(
-              result.pathResult,
-              result.wolfResults,
-              transitionGrid,
-              result.finalGrid,
-            )
-          : null;
-
-        if (nextGrid) {
-          const panelInventory = collectPlacedFlagInInventory(result.panelInventory);
-          // Flag効果発動後のnextGridで継続探索
-          newPuzzleSetGroup.push({
-            grid: nextGrid,
-            phaseHistory: current.phaseHistory,
-            placementHistory: [...current.placementHistory, result.placements],
-            phaseGrids: [...current.phaseGrids, {
-              before: current.grid,
-              after: result.finalGrid
-            }],
-            panelInventory,
-            copyPanels: result.copyPanels,
-            swapOperations: result.swapOperations,
-            phaseStartGrid: current.phaseStartGrid,
-            canPlacePanels: false,
-          });
-        }
-        break;
-      }
-
-      case Result.HasSwitchPath: {
-        const transitionGrid = result.pathResult.nextGrid;
-        const nextGrid = transitionGrid
-          ? createCombinedNextGrid(
-              result.pathResult,
-              result.wolfResults,
-              transitionGrid,
-              result.finalGrid,
-            )
-          : null;
-
-        if (nextGrid) {
-          // Switch効果発動後のnextGridで継続探索
-          newPuzzleSetGroup.push({
-            grid: nextGrid,
-            phaseHistory: current.phaseHistory,
-            placementHistory: [...current.placementHistory, result.placements],
-            phaseGrids: [...current.phaseGrids, {
-              before: current.grid,
-              after: result.finalGrid
-            }],
-            panelInventory: result.panelInventory,
-            copyPanels: result.copyPanels,
-            swapOperations: result.swapOperations,
-            phaseStartGrid: current.phaseStartGrid,
-            canPlacePanels: false,
-          });
-        }
-        break;
-      }
-
-      // その他（NoPath等）は何もしない
-    }
-  }
-
-  return { shouldStop: false, newSolutions, newPuzzleSetGroup };
-};
 
 /** パネル内の最初の配置対象セル（BlackまたはFlag）を取得 */
 const findHighlightCell = (panel: Panel | CopyPanel): { x: number; y: number } | null => {
@@ -586,4 +525,3 @@ export const enumerateSinglePanel = (
   }
   return placements;
 };
-

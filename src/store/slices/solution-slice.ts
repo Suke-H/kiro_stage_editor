@@ -7,15 +7,10 @@ import { solvePuzzle } from "@/logic";
 
 export const solvePuzzleAsync = createAsyncThunk(
   'solution/solve',
-  async ({ grid, panels, minimizePanels }: { 
-    grid: Grid, 
-    panels: Panel[], 
-    minimizePanels: boolean 
-  }) => {
+  async ({ grid, panels }: { grid: Grid; panels: Panel[] }) => {
     // UIの更新を可能にするため、少し待機
     await new Promise(resolve => setTimeout(resolve, 10));
-    const response = solvePuzzle(grid, panels, minimizePanels);
-    return response.solutions;
+    return solvePuzzle(grid, panels);
   }
 );
 
@@ -23,6 +18,7 @@ type SolverStatus = 'not_executed' | 'loading' | 'success' | 'error';
 
 type SolutionState = {
   solutions: PhasedSolution[];
+  isTruncated: boolean; // 上限で打ち切ったか
   numberGrids: NumberGrid[];
   status: SolverStatus;
   error: string | null;
@@ -30,6 +26,7 @@ type SolutionState = {
 
 const initialState: SolutionState = {
   solutions: [],
+  isTruncated: false,
   numberGrids: [],
   status: 'not_executed',
   error: null,
@@ -93,7 +90,8 @@ const solutionSlice = createSlice({
       })
       .addCase(solvePuzzleAsync.fulfilled, (state, action) => {
         state.status = 'success';
-        state.solutions = action.payload;
+        state.solutions = action.payload.solutions;
+        state.isTruncated = action.payload.isTruncated;
       })
       .addCase(solvePuzzleAsync.rejected, (state, action) => {
         state.status = 'error';
