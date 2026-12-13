@@ -37,5 +37,15 @@ export const swapTests = () => {
 
       expect(solutionUsingSwapAndFlag).toBe(true);
     });
+
+    it('同じ種類のマス同士の入れ替えを使って解ける', () => {
+      // URL: http://localhost:5173/stage?cells=h3w5gswwreweeeewercg&panels=s-h1w1gs&mode=play
+      const stageData = 'cells=h3w5gswwreweeeewercg&panels=s-h1w1gs';
+      const { cells, panels } = decodeStageFromUrl(stageData);
+
+      const solutions = solveAllWithRest(cells, panels);
+
+      expect(solutions.some((solution) => usesPanelType(solution, 'Swap'))).toBe(true);
+    });
   });
 };

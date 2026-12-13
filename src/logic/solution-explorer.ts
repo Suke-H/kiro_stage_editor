@@ -293,8 +293,6 @@ const enumerateSwapPanelPlacements = (
           if (!isFirstSwapCell) {
             // (B,A) は (A,B) と同じ結果なので片方のみ列挙
             if (secondY < firstY || (secondY === firstY && secondX < firstX)) continue;
-            // 同じ中身のマス同士の入れ替えは盤面が変わらないので除外
-            if (firstCell.type === secondCell.type && firstCell.side === secondCell.side) continue;
           }
 
           placements.push({
