@@ -67,7 +67,7 @@ export const SolverPanelList: React.FC<SolverPanelListProps> = ({ solutionIndex 
   );
 
   return (
-    <Card className="mt-8 flex-1 bg-[#B3B9D1] min-w-[300px] max-w-[600px]">
+    <Card className="flex-1 bg-[#B3B9D1] min-w-[300px] max-w-[600px]">
       <CardHeader>
         <CardTitle>パネル</CardTitle>
       </CardHeader>

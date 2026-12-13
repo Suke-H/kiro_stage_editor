@@ -18,14 +18,12 @@ export const SolverGridViewer: React.FC<Props> = ({ baseGrid, index }) => {
   // phaseHistoryからフェーズのgridを取得
   let phaseGrid = baseGrid; // フォールバック
   let currentIndex = 0;
-  let solutionNumber = 1; // 解の番号
 
   outer: for (let solutionIdx = 0; solutionIdx < solutions.length; solutionIdx++) {
     const solution = solutions[solutionIdx];
     for (let phaseIndex = 0; phaseIndex < solution.phases.length; phaseIndex++) {
       if (currentIndex === index) {
         phaseGrid = solution.phaseGrids?.[phaseIndex]?.after || baseGrid;
-        solutionNumber = solutionIdx + 1;
         break outer;
       }
       currentIndex++;
@@ -78,7 +76,6 @@ export const SolverGridViewer: React.FC<Props> = ({ baseGrid, index }) => {
 
   return (
     <div className="flex flex-col items-start gap-2">
-      <span className="font-medium">#{solutionNumber}</span>
       <div
         className="grid"
         style={{

@@ -1,7 +1,7 @@
 import { Grid } from '@/types/grid';
 import { Panel } from '@/types/panel';
 import { PanelPlacement, PhasedSolution } from '@/types/panel-placement';
-import { exploreSolutions } from './solution-explorer';
+import { exploreSolutions, exploreSolutionsWithStatus, ExploreResult } from './solution-explorer';
 
 
 /** 最初の解 */
@@ -38,25 +38,10 @@ export const solveAllWithRest = (
 };
 
 /** API レスポンス形式 */
-export interface SolveResponse {
-  solutions: PhasedSolution[];
-}
+export type SolveResponse = ExploreResult;
 
-/** パズル解法（最小パネル数で絞り込み対応） */
+/** パズル解法（フェーズ数、パネル数の少ない順にすべての解を返す） */
 export const solvePuzzle = (
   grid: Grid,
   panels: Panel[],
-  minimizePanels: boolean = false
-): SolveResponse => {
-  let solutions = solveAllWithRest(grid, panels);
-
-  // パネル枚数最小化
-  if (minimizePanels && solutions.length) {
-    const count = (sol: PhasedSolution) =>
-      sol.phases.reduce((t, ph) => t + ph.length, 0);
-    const minCnt = Math.min(...solutions.map(count));
-    solutions = solutions.filter(s => count(s) === minCnt);
-  }
-
-  return { solutions };
-};
+): SolveResponse => exploreSolutionsWithStatus({ initialGrid: grid, panels });
