@@ -1,0 +1,17 @@
+{
+  "name": "kiro-stage-ogp",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node dist/server.js",
+    "dev": "node build.mjs && node dist/server.js"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "1.1.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

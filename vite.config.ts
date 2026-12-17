@@ -20,6 +20,11 @@ export default defineConfig({
       interval: 1000,
     },
     proxy: {
+      // OGP 画像サーバー（ogp/ で npm run dev）
+      '/api/ogp': {
+        target: 'http://localhost:3000',
+        changeOrigin: true,
+      },
       '/api': {
         target: 'http://localhost:8000', // FastAPI が動作するアドレス
         changeOrigin: true,
